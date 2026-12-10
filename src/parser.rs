@@ -1,19 +1,43 @@
 use crate::data_type::DataType;
-use crate::definitions::{N_NODES_ON_STACK, N_VARS_ON_STACK};
+use crate::definitions::N_VARS_ON_STACK;
+
+/// Parsed tokens are large, hence, only few of them are stored inline to keep moves cheap.
+const N_TOKENS_ON_STACK: usize = 8;
 use crate::exerr;
 use crate::result::to_ex;
 use crate::{operators::Operator, ExError, ExResult};
-use regex::Regex;
 use smallvec::SmallVec;
 use std::fmt::Debug;
 use std::mem;
 
-use std::sync::LazyLock;
+/// Characters a variable name can start with, i.e., `[a-zA-Zα-ωΑ-Ω_]`.
+fn is_var_start_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || ('α'..='ω').contains(&c) || ('Α'..='Ω').contains(&c)
+}
 
-static RE_VAR_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Zα-ωΑ-Ω_]+[a-zA-Zα-ωΑ-Ω_0-9]*").unwrap());
-static RE_VAR_NAME_EXACT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Zα-ωΑ-Ω_]+[a-zA-Zα-ωΑ-Ω_0-9]*$").unwrap());
+/// Characters a variable name can contain, i.e., `[a-zA-Zα-ωΑ-Ω_0-9]`.
+fn is_var_char(c: char) -> bool {
+    is_var_start_char(c) || c.is_ascii_digit()
+}
+
+/// Returns the longest prefix of `text` that is a valid variable name.
+fn match_var_name(text: &str) -> Option<&str> {
+    let mut chars = text.char_indices();
+    if !is_var_start_char(chars.next()?.1) {
+        return None;
+    }
+    let end = chars
+        .find(|(_, c)| !is_var_char(*c))
+        .map_or(text.len(), |(i, _)| i);
+    Some(&text[..end])
+}
+
+/// Checks whether the operator representation followed by the next character
+/// forms a variable name as a whole, e.g., `sin` followed by `x`.
+fn is_var_name_with_next_char(repr: &str, next: char) -> bool {
+    let mut chars = repr.chars();
+    chars.next().is_some_and(is_var_start_char) && chars.all(is_var_char) && is_var_char(next)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Paren {
@@ -101,9 +125,9 @@ pub fn find_parsed_vars<'a, T: DataType>(
 pub fn is_numeric_text(text: &str) -> Option<&str> {
     let mut n_dots = 0;
     let n_num_chars = text
-        .chars()
+        .bytes()
         .take_while(|c| {
-            let is_dot = *c == '.';
+            let is_dot = *c == b'.';
             if is_dot {
                 n_dots += 1;
             }
@@ -117,10 +141,9 @@ pub fn is_numeric_text(text: &str) -> Option<&str> {
     }
 }
 
-fn next_char_boundary(text: &str, start_idx: usize) -> usize {
-    (1..text.len())
-        .find(|idx| text.is_char_boundary(start_idx + idx))
-        .expect("there has to be a char boundary somewhere")
+/// Same as `starts_with` but faster for short prefixes since it does not call `memcmp`.
+fn starts_with_bytes(text: &[u8], prefix: &[u8]) -> bool {
+    text.len() >= prefix.len() && prefix.iter().zip(text).all(|(p, t)| p == t)
 }
 
 fn find_op_of_comma<T>(parsed_tokens: &[ParsedToken<T>]) -> Option<usize>
@@ -166,37 +189,54 @@ pub fn tokenize_and_analyze<'a, T, F>(
     text: &'a str,
     ops_in: &[Operator<'a, T>],
     is_numeric: F,
-) -> ExResult<SmallVec<[ParsedToken<'a, T>; N_NODES_ON_STACK]>>
+) -> ExResult<SmallVec<[ParsedToken<'a, T>; N_TOKENS_ON_STACK]>>
 where
     <T as std::str::FromStr>::Err: Debug,
     T: DataType,
     F: Fn(&'a str) -> Option<&'a str>,
 {
-    // We sort operators inverse alphabetically such that log2 has higher priority than log (wlog :D).
-    let mut ops_tmp = ops_in
-        .iter()
-        .enumerate()
-        .clone()
-        .collect::<SmallVec<[_; 64]>>();
-    ops_tmp.sort_unstable_by(|(_, o1), (_, o2)| o2.repr().partial_cmp(o1.repr()).unwrap());
-    let ops_with_idx = ops_tmp; // from now on const
-
+    // Among all operators matching at an offset, the longest one wins such that log2 has
+    // higher priority than log. All matches are prefixes of the same text and, thus,
+    // the longest match is the first one in inverse alphabetical order.
+    // Operators with the same first byte are chained such that only candidates are visited.
+    // The chains preserve the order of `ops_in`.
+    const NO_OP: u32 = u32::MAX;
+    let mut first_op_with_byte = [NO_OP; 256];
+    let mut next_op_with_same_byte = SmallVec::<[u32; 64]>::from_elem(NO_OP, ops_in.len());
+    for (idx, op) in ops_in.iter().enumerate().rev() {
+        if let Some(&byte) = op.repr().as_bytes().first() {
+            next_op_with_same_byte[idx] = first_op_with_byte[byte as usize];
+            first_op_with_byte[byte as usize] = idx as u32;
+        }
+    }
     let find_ops = |byte_offset: usize| {
-        ops_with_idx.iter().find(|(_, op)| {
-            let range_end = byte_offset + op.repr().len();
-            if let Some(maybe_op) = text.get(byte_offset..range_end) {
-                op.repr() == maybe_op
-                    && (op.has_bin()
-                        || range_end >= text.len()
-                        || !RE_VAR_NAME_EXACT.is_match(
-                            &text[byte_offset..range_end + next_char_boundary(text, range_end)],
-                        ))
-            } else {
-                false
+        let rest = &text.as_bytes()[byte_offset..];
+        let mut best: Option<(usize, &Operator<'a, T>)> = None;
+        let mut candidate = first_op_with_byte[rest[0] as usize];
+        while candidate != NO_OP {
+            let idx = candidate as usize;
+            candidate = next_op_with_same_byte[idx];
+            let op = &ops_in[idx];
+            let repr = op.repr();
+            if best.is_some_and(|(_, b)| b.repr().len() >= repr.len())
+                || !starts_with_bytes(rest, repr.as_bytes())
+            {
+                continue;
             }
-        })
+            let after_op = &text[byte_offset + repr.len()..];
+            if op.has_bin()
+                || !after_op
+                    .chars()
+                    .next()
+                    .is_some_and(|next| is_var_name_with_next_char(repr, next))
+            {
+                best = Some((idx, op));
+            }
+        }
+        best
     };
-    let mut res: SmallVec<[_; N_NODES_ON_STACK]> = SmallVec::new();
+    let mut res: SmallVec<[_; N_TOKENS_ON_STACK]> = SmallVec::new();
+    res.reserve(text.len() / 2 + 1);
     let mut cur_byte_offset = 0usize;
     let mut close_additional_paren = false;
     let mut open_paren_count = 0;
@@ -259,10 +299,9 @@ where
                 cur_byte_offset += n_bytes;
                 res.push(match op.constant() {
                     Some(constant) => ParsedToken::<T>::Num(constant),
-                    None => ParsedToken::<T>::Op((*idx, (*op).clone())),
+                    None => ParsedToken::<T>::Op((idx, op.clone())),
                 });
-            } else if let Some(var_str) = RE_VAR_NAME.find(text_rest) {
-                let var_str = var_str.as_str();
+            } else if let Some(var_str) = match_var_name(text_rest) {
                 let n_bytes = var_str.len();
                 cur_byte_offset += n_bytes;
                 res.push(ParsedToken::<T>::Var(var_str));
@@ -278,100 +317,57 @@ where
     Ok(res)
 }
 
-struct PairPreCondition<'a, T: DataType> {
-    apply: fn(&ParsedToken<'a, T>, &ParsedToken<'a, T>) -> ExResult<()>,
-}
-
 fn make_err<T: DataType>(msg: &str, left: &ParsedToken<T>, right: &ParsedToken<T>) -> ExResult<()> {
     Err(exerr!("{}, left: {:?}; right: {:?}", msg, left, right))
 }
 
-fn make_pair_pre_conditions<'a, T: DataType>() -> [PairPreCondition<'a, T>; 7] {
-    [
-        PairPreCondition {
-            apply: |left, right| match (left, right) {
-                (ParsedToken::Paren(_p @ Paren::Close), ParsedToken::Num(_))
-                | (ParsedToken::Paren(_p @ Paren::Close), ParsedToken::Var(_))
-                | (ParsedToken::Num(_), ParsedToken::Paren(_p @ Paren::Open))
-                | (ParsedToken::Var(_), ParsedToken::Paren(_p @ Paren::Open)) => make_err(
-                    "wlog a number/variable cannot be on the right of a closing parenthesis",
-                    left,
-                    right,
-                ),
-                _ => Ok(()),
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| match (left, right) {
-                (ParsedToken::Num(_), ParsedToken::Op((_, op)))
-                | (ParsedToken::Var(_), ParsedToken::Op((_, op)))
-                    // we do not ask for is_unary since operators can be both
-                    if !op.has_bin() => make_err(
-                        "a number/variable cannot be on the left of a unary operator",
-                        left,
-                        right,
-                    ),
-                _ => Ok(()),
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| {
-                match (left, right) {
-                    (ParsedToken::Op((_, op_l)), ParsedToken::Op((_, op_r)))
-                        if !op_l.has_unary() && !op_r.has_unary() => Err(exerr!(
-                            "a binary operator cannot be next to the binary operator, violated by '{}' left of '{}'",
-                            op_l.repr(),
-                            op_r.repr())),
-                    _ => Ok(()),
-                }
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| {
-                match (left, right) {
-                    (ParsedToken::Op((_, op_l)), ParsedToken::Op((_, op_r)))
-                        if !op_l.has_bin() && !op_r.has_unary() => Err(exerr!(
-                            "a unary operator cannot be on the left of a binary one, violated by '{}' left of '{}'",
-                            op_l.repr(),
-                            op_r.repr())),
-                    _ => Ok(()),
-                }
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| match (left, right) {
-                (ParsedToken::Op((_, op)), ParsedToken::Paren(_p @ Paren::Close)) => Err(exerr!(
-                    "an operator cannot be on the left of a closing paren, violated by '{}'",
-                    op.repr()
-                )),
-                _ => Ok(()),
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| {
-                match (left, right) {
-                    (ParsedToken::Paren(_p @ Paren::Close), ParsedToken::Op((_, op))) if !op.has_bin() => {
-                        Err(exerr!("a unary operator cannot be on the right of a closing paren, violated by '{}'", 
-                            op.repr()))
-                    }
-                    _ => Ok(()),
-                }
-            },
-        },
-        PairPreCondition {
-            apply: |left, right| match (left, right) {
-                (
-                    ParsedToken::Paren(_p_l @ Paren::Open),
-                    ParsedToken::Paren(_p_r @ Paren::Close),
-                ) => make_err(
-                    "wlog an opening paren cannot be next to a closing paren",
-                    left,
-                    right,
-                ),
-                _ => Ok(()),
-            },
-        },
-    ]
+/// Checks constellations of two neighboring tokens and returns the error of the first violated condition.
+fn check_pair_pre_conditions<T: DataType>(
+    left: &ParsedToken<T>,
+    right: &ParsedToken<T>,
+) -> ExResult<()> {
+    match (left, right) {
+        (ParsedToken::Paren(Paren::Close), ParsedToken::Num(_))
+        | (ParsedToken::Paren(Paren::Close), ParsedToken::Var(_))
+        | (ParsedToken::Num(_), ParsedToken::Paren(Paren::Open))
+        | (ParsedToken::Var(_), ParsedToken::Paren(Paren::Open)) => make_err(
+            "wlog a number/variable cannot be on the right of a closing parenthesis",
+            left,
+            right,
+        ),
+        (ParsedToken::Num(_), ParsedToken::Op((_, op)))
+        | (ParsedToken::Var(_), ParsedToken::Op((_, op)))
+            // we do not ask for is_unary since operators can be both
+            if !op.has_bin() => make_err(
+                "a number/variable cannot be on the left of a unary operator",
+                left,
+                right,
+            ),
+        (ParsedToken::Op((_, op_l)), ParsedToken::Op((_, op_r)))
+            if !op_l.has_unary() && !op_r.has_unary() => Err(exerr!(
+                "a binary operator cannot be next to the binary operator, violated by '{}' left of '{}'",
+                op_l.repr(),
+                op_r.repr())),
+        (ParsedToken::Op((_, op_l)), ParsedToken::Op((_, op_r)))
+            if !op_l.has_bin() && !op_r.has_unary() => Err(exerr!(
+                "a unary operator cannot be on the left of a binary one, violated by '{}' left of '{}'",
+                op_l.repr(),
+                op_r.repr())),
+        (ParsedToken::Op((_, op)), ParsedToken::Paren(Paren::Close)) => Err(exerr!(
+            "an operator cannot be on the left of a closing paren, violated by '{}'",
+            op.repr()
+        )),
+        (ParsedToken::Paren(Paren::Close), ParsedToken::Op((_, op))) if !op.has_bin() => {
+            Err(exerr!("a unary operator cannot be on the right of a closing paren, violated by '{}'",
+                op.repr()))
+        }
+        (ParsedToken::Paren(Paren::Open), ParsedToken::Paren(Paren::Close)) => make_err(
+            "wlog an opening paren cannot be next to a closing paren",
+            left,
+            right,
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Tries to give useful error messages for invalid constellations of the parsed tokens
@@ -392,40 +388,22 @@ where
         return Err(ExError::new("cannot parse empty string"));
     };
 
-    let pair_pre_conditions = make_pair_pre_conditions::<T>();
-    (0..parsed_tokens.len() - 1)
-        .map(|i| {
-            let failed = pair_pre_conditions
-                .iter()
-                .map(|ppc| (ppc.apply)(&parsed_tokens[i], &parsed_tokens[i + 1]))
-                .find(|ppc_res| ppc_res.is_err());
-            match failed {
-                Some(failed_ppc) => failed_ppc,
-                None => Ok(()),
-            }
-        })
-        .collect::<ExResult<Vec<_>>>()?;
+    for pair in parsed_tokens.windows(2) {
+        check_pair_pre_conditions(&pair[0], &pair[1])?;
+    }
 
     let mut open_paren_cnt = 0i32;
-    parsed_tokens
-        .iter()
-        .enumerate()
-        .map(|(i, expr_elt)| -> ExResult<()> {
-            match expr_elt {
-                ParsedToken::Paren(p) => {
-                    open_paren_cnt += match p {
-                        Paren::Close => -1,
-                        Paren::Open => 1,
-                    };
-                    if open_paren_cnt < 0 {
-                        return Err(exerr!("too many closing parentheses until position {}", i));
-                    }
-                    Ok(())
-                }
-                _ => Ok(()),
+    for (i, expr_elt) in parsed_tokens.iter().enumerate() {
+        if let ParsedToken::Paren(p) = expr_elt {
+            open_paren_cnt += match p {
+                Paren::Close => -1,
+                Paren::Open => 1,
+            };
+            if open_paren_cnt < 0 {
+                return Err(exerr!("too many closing parentheses until position {}", i));
             }
-        })
-        .collect::<ExResult<Vec<_>>>()?;
+        }
+    }
     if open_paren_cnt != 0 {
         Err(ExError::new("parentheses mismatch"))
     } else if let ParsedToken::Op(_) = parsed_tokens[parsed_tokens.len() - 1] {

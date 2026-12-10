@@ -43,8 +43,8 @@ mod detail {
 
     use super::{ExprIdxVec, DEPTH_PRIO_STEP};
 
-    pub type FlatNodeVec<T> = SmallVec<[FlatNode<T>; N_NODES_ON_STACK]>;
-    pub type FlatOpVec<T> = SmallVec<[FlatOp<T>; N_NODES_ON_STACK]>;
+    pub type FlatNodeVec<T> = Vec<FlatNode<T>>;
+    pub type FlatOpVec<T> = Vec<FlatOp<T>>;
     type UnaryOpIdxDepthStack = SmallVec<[(usize, i64); N_UNARYOPS_OF_DEEPEX_ON_STACK]>;
     const CANNOT_FIND_OP_MSG: &str =
         "Bug! It should not be possible that I cannot find my own operator";
@@ -647,18 +647,16 @@ mod detail {
                 }
                 _ => &ops[bin_op_idx].bin_op.op.prio * 10,
             };
-        let mut indices: ExprIdxVec = (0..ops.len()).collect();
-        indices.sort_by(|i1, i2| {
-            let prio_i1 = prio_increase(*i1);
-            let prio_i2 = prio_increase(*i2);
-            prio_i2.partial_cmp(&prio_i1).unwrap()
-        });
-        indices
+        // sorting by (descending priority, ascending index) equals a stable sort by priority
+        let mut prio_with_idx = (0..ops.len())
+            .map(|i| (std::cmp::Reverse(prio_increase(i)), i))
+            .collect::<SmallVec<[_; N_NODES_ON_STACK]>>();
+        prio_with_idx.sort_unstable();
+        prio_with_idx.into_iter().map(|(_, i)| i).collect()
     }
 }
 /// Flattened expressions make efficient evaluation possible.
-/// Simplified, a flat expression consists of a [`SmallVec`](https://docs.rs/smallvec/)
-/// of nodes and a [`SmallVec`](https://docs.rs/smallvec/) of operators that are applied
+/// Simplified, a flat expression consists of a vector of nodes and a vector of operators that are applied
 /// to the nodes in an order following operator priorities.
 ///
 /// Creation of expressions is possible with the function [`parse`](crate::parse) which is equivalent to
@@ -732,7 +730,10 @@ where
 
         for node in &mut self.nodes {
             if let FlatNodeKind::Num(num) = &node.kind {
-                *node = FlatNode::from_kind(FlatNodeKind::Num(node.unary_op.apply(num.clone())));
+                if node.unary_op.len() > 0 {
+                    *node =
+                        FlatNode::from_kind(FlatNodeKind::Num(node.unary_op.apply(num.clone())));
+                }
             }
         }
         for (i, &bin_op_idx) in self.prio_indices.iter().enumerate() {
@@ -766,13 +767,17 @@ where
             }
         }
 
-        self.flat_ops = self
-            .flat_ops
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !used_prio_indices.contains(i))
-            .map(|(_, op)| op.clone())
-            .collect();
+        if used_prio_indices.is_empty() {
+            // nothing has been merged, ops and priorities stay as they are
+            return;
+        }
+
+        let mut op_idx = 0;
+        self.flat_ops.retain(|_| {
+            let keep = !used_prio_indices.contains(&op_idx);
+            op_idx += 1;
+            keep
+        });
 
         self.prio_indices = detail::prioritized_indices_flat(&self.flat_ops, &self.nodes);
     }
